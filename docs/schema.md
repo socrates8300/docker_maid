@@ -373,7 +373,7 @@ with exit `6`.
 
 ## Daemon NDJSON
 
-`daemon --format json` writes these event types to stdout:
+`daemon --format json` writes these event types to stdout, or to the `--log-file` path. That file also receives the warning and error documents that otherwise go to stderr:
 
 | Event | Purpose |
 |---|---|

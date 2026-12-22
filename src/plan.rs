@@ -5,7 +5,7 @@ use crate::observation::ObservationState;
 use crate::state::ProtectionState;
 use globset::{Glob, GlobMatcher};
 use regex::Regex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -302,10 +302,10 @@ pub fn build_plan_with_context(
     context: &PlanContext<'_>,
 ) -> Result<Plan, PlanError> {
     let policy = CompiledPolicy::compile(config)?;
-    let build_cache_removals = policy.build_cache_removals(&inventory, now_epoch_seconds);
+    let build_cache = policy.select_build_cache(&inventory, now_epoch_seconds);
     let mut decisions = inventory
         .into_iter()
-        .map(|item| policy.decide(item, now_epoch_seconds, &build_cache_removals, context))
+        .map(|item| policy.decide(item, now_epoch_seconds, &build_cache, context))
         .collect::<Vec<_>>();
     decisions.sort_by(|left, right| {
         (left.resource.kind, &left.resource.name, &left.resource.id).cmp(&(
@@ -436,7 +436,7 @@ impl CompiledPolicy {
         &self,
         item: InventoryItem,
         now: i64,
-        build_cache_removals: &BTreeMap<String, String>,
+        build_cache: &BuildCacheSelection,
         context: &PlanContext<'_>,
     ) -> Decision {
         if let Some(reason) = context.protection.match_reason(&item) {
@@ -452,7 +452,7 @@ impl CompiledPolicy {
             ResourceKind::Image => self.decide_image(item, unreferenced_age),
             ResourceKind::Volume => self.decide_volume(item, unreferenced_age),
             ResourceKind::Network => self.decide_network(item, unreferenced_age),
-            ResourceKind::BuildCache => self.decide_build_cache(item, now, build_cache_removals),
+            ResourceKind::BuildCache => self.decide_build_cache(item, now, build_cache),
         }
     }
 
@@ -659,13 +659,9 @@ impl CompiledPolicy {
         unowned(item)
     }
 
-    fn build_cache_removals(
-        &self,
-        inventory: &[InventoryItem],
-        now: i64,
-    ) -> BTreeMap<String, String> {
+    fn select_build_cache(&self, inventory: &[InventoryItem], now: i64) -> BuildCacheSelection {
         let Some(rule) = &self.build_cache else {
-            return BTreeMap::new();
+            return BuildCacheSelection::default();
         };
         let cache = inventory
             .iter()
@@ -729,14 +725,14 @@ impl CompiledPolicy {
                 retained_bytes = retained_bytes.saturating_sub(item.size.unwrap_or(0));
             }
         }
-        removals
+        BuildCacheSelection::without_parents_of_kept_records(&cache, removals)
     }
 
     fn decide_build_cache(
         &self,
         item: InventoryItem,
         now: i64,
-        removals: &BTreeMap<String, String>,
+        selection: &BuildCacheSelection,
     ) -> Decision {
         if self.build_cache.is_none() {
             return unowned(item);
@@ -750,7 +746,7 @@ impl CompiledPolicy {
                 "authorized-unscoped build cache is in use or shared with an image".to_owned(),
             );
         }
-        if let Some(reason) = removals.get(&item.id) {
+        if let Some(reason) = selection.removals.get(&item.id) {
             return remove(
                 item,
                 Disposition::AuthorizedUnscoped,
@@ -759,7 +755,9 @@ impl CompiledPolicy {
                 reason.clone(),
             );
         }
-        let reason = if age.is_none() {
+        let reason = if selection.held_by_child.contains(&item.id) {
+            "authorized-unscoped build cache is the parent of a kept cache record"
+        } else if age.is_none() {
             "authorized-unscoped build cache has no usable age; kept conservatively"
         } else {
             "authorized-unscoped build cache does not meet the configured age or budget policy"
@@ -770,6 +768,47 @@ impl CompiledPolicy {
             Some("build-cache".to_owned()),
             reason.to_owned(),
         )
+    }
+}
+
+/// Build-cache records one plan may remove, and the ones a child holds back.
+#[derive(Default)]
+struct BuildCacheSelection {
+    removals: BTreeMap<String, String>,
+    held_by_child: BTreeSet<String>,
+}
+
+impl BuildCacheSelection {
+    /// Drop every selected record that a kept record descends from.
+    ///
+    /// Docker reports such a parent as neither in use nor shared, but its
+    /// prune endpoint silently declines to delete it while the child exists.
+    fn without_parents_of_kept_records(
+        cache: &[&InventoryItem],
+        mut removals: BTreeMap<String, String>,
+    ) -> Self {
+        let parents = cache
+            .iter()
+            .map(|item| (item.id.as_str(), item.parent_ids.as_slice()))
+            .collect::<BTreeMap<_, _>>();
+        let mut held_by_child = BTreeSet::new();
+        let mut kept = parents
+            .keys()
+            .copied()
+            .filter(|id| !removals.contains_key(*id))
+            .collect::<Vec<_>>();
+        while let Some(child) = kept.pop() {
+            for parent in parents.get(child).copied().unwrap_or_default() {
+                if removals.remove(parent).is_some() {
+                    held_by_child.insert(parent.clone());
+                    kept.push(parent);
+                }
+            }
+        }
+        Self {
+            removals,
+            held_by_child,
+        }
     }
 }
 
@@ -1206,6 +1245,50 @@ allow_unscoped = true
             .expect("in-use decision");
         assert_eq!(in_use.action, Action::Keep);
         assert!(in_use.reason.contains("in use"));
+    }
+
+    #[test]
+    fn build_cache_ancestors_of_a_kept_record_are_not_removal_targets() {
+        let config = config(
+            r#"
+[rules.build_cache]
+older_than = "12h"
+allow_unscoped = true
+"#,
+        );
+        let cache = |name: &str, parent: Option<&str>, age: i64| {
+            let mut record = item(ResourceKind::BuildCache, name);
+            record.id = name.to_owned();
+            record.parent_ids = parent.map(str::to_owned).into_iter().collect();
+            record.state_since = Some(NOW - age);
+            record
+        };
+        let plan = build_plan(
+            &config,
+            vec![
+                cache("live-base", None, 86_400),
+                cache("live-middle", Some("live-base"), 86_400),
+                cache("live-leaf", Some("live-middle"), 60),
+                cache("dead-base", None, 86_400),
+                cache("dead-leaf", Some("dead-base"), 86_400),
+            ],
+            NOW,
+        )
+        .expect("plan");
+
+        let removals = plan
+            .decisions
+            .iter()
+            .filter(|decision| decision.action == Action::Remove)
+            .map(|decision| decision.resource.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(removals, vec!["dead-base", "dead-leaf"]);
+        let base = plan
+            .decisions
+            .iter()
+            .find(|decision| decision.resource.name == "live-base")
+            .expect("live-base decision");
+        assert!(base.reason.contains("parent of a kept"), "{}", base.reason);
     }
 
     #[test]

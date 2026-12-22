@@ -105,6 +105,25 @@ pub async fn collect_inventory(config: &Config) -> Result<Vec<InventoryItem>, In
     collect_inventory_inner(config, config.rules.build_cache.is_some(), false).await
 }
 
+/// Inventory everything that can change a policy decision for one kind.
+///
+/// Delete-time revalidation runs this before every deletion. Build-cache
+/// decisions depend only on the cache graph, and no other decision reads it,
+/// so neither side pays for the other's Docker queries.
+///
+/// # Errors
+///
+/// Returns an error in the same cases as [`collect_inventory`].
+pub async fn collect_inventory_for_kind(
+    config: &Config,
+    kind: ResourceKind,
+) -> Result<Vec<InventoryItem>, InventoryError> {
+    if kind == ResourceKind::BuildCache {
+        return read_build_cache(&connect()?).await;
+    }
+    collect_inventory_inner(config, false, false).await
+}
+
 /// Inventory every resource type for the interactive configurator.
 ///
 /// Build-cache discovery is best effort because older daemons can omit its
@@ -129,10 +148,7 @@ async fn collect_inventory_inner(
     include_build_cache: bool,
     optional_build_cache: bool,
 ) -> Result<Vec<InventoryItem>, InventoryError> {
-    let docker = Docker::connect_with_defaults().map_err(|source| InventoryError::Docker {
-        operation: "connection setup".to_owned(),
-        source,
-    })?;
+    let docker = connect()?;
     let (containers, images, volumes, networks) = read_docker_lists(&docker).await?;
     let inspect_container_state = needs_container_state(config);
 
@@ -158,6 +174,13 @@ async fn collect_inventory_inner(
         (left.kind, &left.name, &left.id).cmp(&(right.kind, &right.name, &right.id))
     });
     Ok(inventory)
+}
+
+fn connect() -> Result<Docker, InventoryError> {
+    Docker::connect_with_defaults().map_err(|source| InventoryError::Docker {
+        operation: "connection setup".to_owned(),
+        source,
+    })
 }
 
 async fn read_build_cache(docker: &Docker) -> Result<Vec<InventoryItem>, InventoryError> {

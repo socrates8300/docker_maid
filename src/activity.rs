@@ -16,6 +16,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const SCHEMA_VERSION: u32 = 1;
 const MAX_EVENTS: usize = 10_000;
 const MAX_BYTES: usize = 5 * 1024 * 1024;
+/// Rotation keeps this fraction of each cap. Keeping all of it would leave the
+/// journal full, so every later append would rewrite the whole file.
+const RETAINED_FRACTION: usize = 2;
 static NEXT_PASS_ID: AtomicU64 = AtomicU64::new(0);
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -306,7 +309,11 @@ impl ActivityJournal {
 
         let mut lines = read_lines(&rotated)?;
         lines.extend(read_lines(&active)?);
-        let retained = retain_newest_lines(lines, MAX_EVENTS, MAX_BYTES);
+        let retained = retain_newest_lines(
+            lines,
+            MAX_EVENTS / RETAINED_FRACTION,
+            MAX_BYTES / RETAINED_FRACTION,
+        );
         let bytes = retained.iter().map(|line| line.len() + 1).sum();
         let mut payload = Vec::with_capacity(bytes);
         for line in retained {
@@ -689,6 +696,30 @@ mod tests {
             retain_newest_lines(lines, 10, 11),
             vec![b"middle".to_vec(), b"new".to_vec()]
         );
+    }
+
+    #[test]
+    fn a_full_journal_rotates_once_instead_of_on_every_append() {
+        let root =
+            std::env::temp_dir().join(format!("docker-maid-activity-full-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let journal = ActivityJournal::new(StatePaths::new(root.clone()));
+        journal.start_pass("seed", "abc", 1).unwrap();
+        let line = fs::read(root.join("activity.jsonl")).unwrap();
+        fs::write(root.join("activity.jsonl"), line.repeat(MAX_EVENTS)).unwrap();
+
+        journal.start_pass("first", "abc", 2).unwrap();
+        let rotated = fs::read(root.join("activity.1.jsonl")).unwrap();
+        journal.start_pass("second", "abc", 3).unwrap();
+
+        assert!(
+            fs::read(root.join("activity.1.jsonl")).unwrap() == rotated,
+            "the second append rewrote the rotated journal"
+        );
+        let newest = journal.snapshot().unwrap().pop().unwrap();
+        assert_eq!(newest.source, "second");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

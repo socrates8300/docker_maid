@@ -323,7 +323,10 @@ requires `allow_unscoped = true` plus `older_than`, `max_bytes`, or both.
 Cache age uses Docker's last-used timestamp, with creation time as a
 fallback. `max_bytes` selects oldest inactive records until the cache is
 within budget. Records in use or shared with an image are kept. Records
-with no usable age are not selected. Every configured cache pass emits
+with no usable age are not selected. Neither is the parent of any kept
+record: Docker lists such a parent as unused but will not delete it while
+its child exists. A budget held up this way stays exceeded until the
+children qualify too. Every configured cache pass emits
 an authorized-unscoped warning.
 
 ### Clean
@@ -355,19 +358,29 @@ failure.
 `daemon` runs a pass immediately, then waits.
 
 - Docker events wake **one** planner pass after 500 ms of quiet.
+- Only events that can change a decision count: container, image, volume,
+  and network changes. Healthcheck `exec_*` events and build-cache prunes
+  do not wake a pass.
 - A burst is one wake, not one pass per event.
 - The configured interval is the backstop when Docker is quiet or events
   never stop.
 - Every wake uses the same plan, protection lock, revalidation, and
   `--apply` gate as `clean`.
-- Event payloads are discarded. They do not infer ownership or inspect
-  liveness. Events have no delete path.
+- Only an event's type and action are read. They do not infer ownership
+  or inspect liveness. Events have no delete path.
+- A target Docker refuses to delete is kept for one hour, or until the
+  resource changes. `SIGHUP` and a restart clear that memory.
 
 ```sh
 docker_maid daemon
 docker_maid daemon --apply
 docker_maid daemon --apply --interval 30s
+docker_maid daemon --apply --log-file ~/.local/state/docker_maid/daemon.log
 ```
+
+`--log-file` replaces both stdout and stderr. The file rotates to
+`<PATH>.1` at 5 MiB, so the pair stays within 10 MiB. Use it under a
+service manager: `launchd` never rotates the files it redirects to.
 
 On macOS and Linux, `SIGHUP` starts an immediate pass with the latest
 configuration. `SIGTERM` and `SIGINT` wait for the current pass to
@@ -423,7 +436,8 @@ holds that lock through the Docker request.
 
 Every `clean --apply` or `daemon --apply` pass appends schema-versioned,
 correlated events to `activity.jsonl`. Complete records are serialized
-across processes. History is bounded to 10,000 events and 5 MiB.
+across processes. History is bounded to 10,000 events and 5 MiB. Reaching
+either limit drops the oldest half.
 `status` reports current disposition counts and the most recent completed
 pass after a process restart.
 
@@ -644,6 +658,8 @@ remove disposable objects; they are not a cleanup of your daemon.
 | `src/activity.rs` | Durable JSONL journal |
 | `src/machine.rs` | Versioned JSON / NDJSON |
 | `src/tui.rs` | ratatui / crossterm frontend |
+| `src/refusal.rs` | Holds back targets Docker refused to delete |
+| `src/output.rs` | Process output and the rotating daemon log |
 | `src/wakeup.rs` | Event debounce and interval backstop |
 | `src/labels.rs` | Sole ownership-key table |
 | `src/stamp.rs` / `spawn.rs` | Creation-time stamp and thin sandbox |

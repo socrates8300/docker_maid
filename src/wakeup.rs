@@ -5,6 +5,7 @@
 //! events becomes one wake after a quiet debounce. The configured interval
 //! remains the backstop when events never go quiet.
 
+use bollard::models::{EventMessage, EventMessageTypeEnum};
 use bollard::query_parameters::EventsOptions;
 use bollard::Docker;
 use futures_util::StreamExt;
@@ -75,10 +76,40 @@ impl EventInbox {
     }
 }
 
-/// Follow the local Docker event stream and count arrivals.
+/// Whether an event can change what the planner would decide.
 ///
-/// The payload is discarded. Labels, state, and actor identity are not read,
-/// so this path cannot infer ownership or inspect liveness.
+/// This is an allowlist because Docker reports far more than changes. Every
+/// container healthcheck emits three `exec_*` events, and the maid's own
+/// build-cache prunes emit `builder prune` even when they free nothing, so an
+/// unfiltered stream makes each pass wake the next one.
+fn wakes_planner(event: &EventMessage) -> bool {
+    let (Some(kind), Some(action)) = (event.typ, event.action.as_deref()) else {
+        return false;
+    };
+    match kind {
+        EventMessageTypeEnum::CONTAINER => matches!(
+            action,
+            "create" | "start" | "stop" | "die" | "pause" | "unpause" | "rename" | "destroy"
+        ),
+        EventMessageTypeEnum::IMAGE => matches!(
+            action,
+            "create" | "pull" | "load" | "import" | "tag" | "untag" | "delete"
+        ),
+        EventMessageTypeEnum::VOLUME => matches!(action, "create" | "destroy"),
+        EventMessageTypeEnum::NETWORK => {
+            matches!(
+                action,
+                "create" | "connect" | "disconnect" | "destroy" | "remove"
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Follow the local Docker event stream and count changes that matter.
+///
+/// Only the event type and action are read. Labels, state, and actor identity
+/// are not, so this path cannot infer ownership or inspect liveness.
 #[must_use]
 pub fn spawn_docker_event_listener(inbox: Arc<EventInbox>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(listen_event_streams(
@@ -91,9 +122,12 @@ pub fn spawn_docker_event_listener(inbox: Arc<EventInbox>) -> tokio::task::JoinH
 async fn connect_docker_event_stream(
 ) -> Result<impl futures_util::Stream<Item = Result<(), ()>> + Unpin, ()> {
     let docker = Docker::connect_with_defaults().map_err(|_| ())?;
-    Ok(docker
-        .events(None::<EventsOptions>)
-        .map(|item| item.map(|_| ()).map_err(|_| ())))
+    Ok(docker.events(None::<EventsOptions>).filter_map(|item| {
+        std::future::ready(match item {
+            Ok(event) => wakes_planner(&event).then_some(Ok(())),
+            Err(_) => Some(Err(())),
+        })
+    }))
 }
 
 async fn listen_event_streams<S, F, Fut>(inbox: Arc<EventInbox>, mut connect: F, backoff: Duration)
@@ -195,6 +229,43 @@ mod tests {
 
     async fn wake(inbox: &EventInbox, interval: Duration, debounce: Duration) -> DaemonWake {
         next_wake(inbox, interval, debounce, pending()).await
+    }
+
+    fn event(kind: EventMessageTypeEnum, action: &str) -> EventMessage {
+        EventMessage {
+            typ: Some(kind),
+            action: Some(action.to_owned()),
+            ..EventMessage::default()
+        }
+    }
+
+    #[test]
+    fn inventory_changes_wake_the_planner() {
+        for (kind, action) in [
+            (EventMessageTypeEnum::CONTAINER, "stop"),
+            (EventMessageTypeEnum::CONTAINER, "die"),
+            (EventMessageTypeEnum::CONTAINER, "destroy"),
+            (EventMessageTypeEnum::IMAGE, "untag"),
+            (EventMessageTypeEnum::VOLUME, "create"),
+            (EventMessageTypeEnum::NETWORK, "disconnect"),
+        ] {
+            assert!(wakes_planner(&event(kind, action)), "{kind} {action}");
+        }
+    }
+
+    #[test]
+    fn events_that_change_no_decision_do_not_wake_the_planner() {
+        for (kind, action) in [
+            (EventMessageTypeEnum::BUILDER, "prune"),
+            (EventMessageTypeEnum::CONTAINER, "exec_create: /bin/true"),
+            (EventMessageTypeEnum::CONTAINER, "exec_start: /bin/true"),
+            (EventMessageTypeEnum::CONTAINER, "exec_die"),
+            (EventMessageTypeEnum::CONTAINER, "health_status: healthy"),
+            (EventMessageTypeEnum::VOLUME, "mount"),
+        ] {
+            assert!(!wakes_planner(&event(kind, action)), "{kind} {action}");
+        }
+        assert!(!wakes_planner(&EventMessage::default()));
     }
 
     #[tokio::test]

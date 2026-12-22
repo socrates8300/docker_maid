@@ -9,12 +9,13 @@ use docker_maid::configurator::{
     propose_configuration, refresh_candidate_warnings, survey_inventory, write_proposal,
     ConfigProposal, ConfiguratorError, PolicyProfile, PolicySettings, ProposalRequest,
 };
-use docker_maid::executor::{execute_plan, ExecutionReport};
+use docker_maid::executor::{execute_plan_with_refusals, ExecutionReport};
 use docker_maid::inventory::{collect_inventory, collect_inventory_for_configuration};
 use docker_maid::labels;
 use docker_maid::machine;
 use docker_maid::observation::{ObservationState, ObservationStore};
 use docker_maid::plan::{build_plan_with_context, Action, Disposition, Plan, PlanContext};
+use docker_maid::refusal::RefusalMemory;
 use docker_maid::spawn::{spawn_sandbox, SpawnError, SpawnOutcome, SpawnRequest};
 use docker_maid::stamp::Stamp;
 use docker_maid::state::{ProtectionKind, ProtectionState, ProtectionStore, StatePaths};
@@ -24,12 +25,18 @@ use docker_maid::wakeup::{
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod output;
 mod tui;
+
+use output::{
+    redirect_to_log, write_diagnostic, write_error_diagnostic, write_json_payload, write_payload,
+    write_serializable_payload, write_warning_diagnostic,
+};
 
 const EXIT_PENDING: u8 = 1;
 const EXIT_PARTIAL: u8 = 2;
@@ -55,6 +62,11 @@ struct Cli {
     /// Alias for --format json.
     #[arg(long, global = true, conflicts_with = "format")]
     json: bool,
+
+    /// Send `daemon` output to this file instead of stdout and stderr. It
+    /// rotates to `<PATH>.1` at 5 MiB, which bounds the pair to 10 MiB.
+    #[arg(long, global = true, value_name = "PATH")]
+    log_file: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Command,
@@ -476,6 +488,16 @@ impl From<docker_maid::activity::ActivityError> for RunError {
 
 async fn run(cli: Cli, format: OutputFormat) -> Result<RunOutcome, RunError> {
     let machine_format_requested = cli.format.is_some() || cli.json;
+    if let Some(path) = &cli.log_file {
+        if !matches!(cli.command, Command::Daemon { .. }) {
+            return Err(RunError::Usage(
+                "--log-file applies only to daemon".to_owned(),
+            ));
+        }
+        redirect_to_log(path).map_err(|error| {
+            RunError::State(format!("cannot open log {}: {error}", path.display()))
+        })?;
+    }
     match cli.command {
         Command::Tui { attach } => {
             run_tui_command(cli.config.as_deref(), machine_format_requested, attach).await
@@ -1078,7 +1100,7 @@ async fn run_cleanup(
 ) -> Result<RunOutcome, RunError> {
     let prepared = prepare_cleanup(explicit_config, format).await?;
     let result = if clean_command && apply {
-        apply_cleanup(&prepared, "clean", format).await?
+        apply_cleanup(&prepared, "clean", format, &mut RefusalMemory::default()).await?
     } else {
         dry_run_cleanup(&prepared)
     };
@@ -1164,6 +1186,7 @@ async fn apply_cleanup(
     prepared: &PreparedCleanup,
     source: &str,
     format: OutputFormat,
+    refusals: &mut RefusalMemory,
 ) -> Result<CleanupPassResult, RunError> {
     let authorized_unscoped = prepared
         .plan
@@ -1190,13 +1213,14 @@ async fn apply_cleanup(
         started_at,
     )?;
     let report = if prepared.plan.has_pending_removals() {
-        execute_plan(
+        execute_plan_with_refusals(
             &prepared.loaded.path,
             &prepared.loaded.config,
             &prepared.loaded.source,
             &prepared.plan,
             &prepared.protection_store,
             &prepared.observations,
+            refusals,
         )
         .await?
     } else {
@@ -1244,6 +1268,7 @@ async fn run_daemon(
     let mut coalesced_events = None;
     let mut reconnects = None;
     let mut pass_number = 0u64;
+    let mut refusals = RefusalMemory::default();
 
     let outcome = loop {
         pass_number = pass_number.saturating_add(1);
@@ -1264,6 +1289,7 @@ async fn run_daemon(
             pass_number,
             trigger,
             format,
+            &mut refusals,
         )
         .await
         {
@@ -1291,6 +1317,7 @@ async fn run_daemon(
             }
             DaemonWake::Reload => {
                 announce_daemon_reload(format)?;
+                refusals = RefusalMemory::default();
                 trigger = "SIGHUP";
                 coalesced_events = None;
                 reconnects = None;
@@ -1391,11 +1418,13 @@ async fn run_daemon_pass(
     pass_number: u64,
     trigger: &str,
     format: OutputFormat,
+    refusals: &mut RefusalMemory,
 ) -> Result<Duration, RunError> {
-    let prepared = prepare_cleanup(explicit_config, format).await?;
+    let mut prepared = prepare_cleanup(explicit_config, format).await?;
+    refusals.hold_back(&mut prepared.plan, epoch_seconds()?);
     let next_interval = daemon_interval(&prepared.loaded.config, interval_override)?;
     let result = if apply {
-        apply_cleanup(&prepared, "daemon", format).await?
+        apply_cleanup(&prepared, "daemon", format, refusals).await?
     } else {
         dry_run_cleanup(&prepared)
     };
@@ -1773,55 +1802,6 @@ fn load_selected_config(
         })?;
     let xdg = config_home();
     load_config(explicit, &current_dir, xdg.as_deref()).map_err(RunError::from)
-}
-
-fn write_payload(payload: &[u8]) -> io::Result<()> {
-    let stdout = io::stdout();
-    let mut writer = stdout.lock();
-    writer.write_all(payload)?;
-    writer.flush()
-}
-
-fn write_json_payload(value: &serde_json::Value) -> io::Result<()> {
-    let payload = machine::to_line(value).map_err(io::Error::other)?;
-    write_payload(&payload)
-}
-
-fn write_serializable_payload(value: &impl serde::Serialize) -> io::Result<()> {
-    let value = serde_json::to_value(value).map_err(io::Error::other)?;
-    write_json_payload(&value)
-}
-
-fn write_diagnostic(message: &str) {
-    let stderr = io::stderr();
-    let mut writer = stderr.lock();
-    let _ = writeln!(writer, "{message}");
-}
-
-fn write_error_diagnostic(format: OutputFormat, kind: &str, message: &str) {
-    if format == OutputFormat::Json {
-        write_json_diagnostic(&machine::error_document(kind, message.trim_end()));
-    } else {
-        write_diagnostic(&format!("error: {}", message.trim_end()));
-    }
-}
-
-fn write_warning_diagnostic(format: OutputFormat, kind: &str, message: &str) {
-    if format == OutputFormat::Json {
-        write_json_diagnostic(&machine::warning_document(kind, message));
-    } else {
-        write_diagnostic(&format!("warning: {message}"));
-    }
-}
-
-fn write_json_diagnostic(value: &serde_json::Value) {
-    let Ok(payload) = machine::to_line(value) else {
-        return;
-    };
-    let stderr = io::stderr();
-    let mut writer = stderr.lock();
-    let _ = writer.write_all(&payload);
-    let _ = writer.flush();
 }
 
 fn output_error_exit_code(error: &io::Error) -> u8 {

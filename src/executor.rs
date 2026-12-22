@@ -1,11 +1,12 @@
 //! Safety-critical application of an immutable cleanup plan.
 
 use crate::config::{load_config, Config, LoadedConfig};
-use crate::inventory::{collect_inventory, InventoryError};
+use crate::inventory::{collect_inventory_for_kind, InventoryError};
 use crate::observation::ObservationState;
 use crate::plan::{
     build_plan_with_context, Action, Decision, Plan, PlanContext, ResourceKind, ResourceState,
 };
+use crate::refusal::RefusalMemory;
 use crate::state::{ProtectionState, ProtectionStore, StateError};
 use bollard::errors::Error as BollardError;
 use bollard::models::BuildPruneResponse;
@@ -170,6 +171,35 @@ pub async fn execute_plan(
     protection_store: &ProtectionStore,
     observations: &ObservationState,
 ) -> Result<ExecutionReport, ExecutionError> {
+    execute_plan_with_refusals(
+        config_path,
+        initial_config,
+        initial_source,
+        initial_plan,
+        protection_store,
+        observations,
+        &mut RefusalMemory::default(),
+    )
+    .await
+}
+
+/// Apply a plan as [`execute_plan`] does, and record each deletion Docker
+/// refused so a long-running caller can hold it back from later passes.
+///
+/// Targets dropped by revalidation are not refusals: Docker was never asked.
+///
+/// # Errors
+///
+/// Returns an error in the same cases as [`execute_plan`].
+pub async fn execute_plan_with_refusals(
+    config_path: &Path,
+    initial_config: &Config,
+    initial_source: &str,
+    initial_plan: &Plan,
+    protection_store: &ProtectionStore,
+    observations: &ObservationState,
+    refusals: &mut RefusalMemory,
+) -> Result<ExecutionReport, ExecutionError> {
     let docker = Docker::connect_with_defaults().map_err(ExecutionError::DockerSetup)?;
     let targets = ordered_removal_targets(initial_plan);
     let mut outcomes = Vec::with_capacity(targets.len());
@@ -178,7 +208,7 @@ pub async fn execute_plan(
         let protection = protection_store
             .locked_snapshot()
             .map_err(ExecutionError::State)?;
-        let outcome = process_target(
+        let (outcome, refused) = process_target(
             &docker,
             config_path,
             initial_config,
@@ -188,12 +218,19 @@ pub async fn execute_plan(
             observations,
         )
         .await;
+        if refused {
+            // An unreadable clock only costs a retry on the next pass.
+            if let Ok(now) = epoch_seconds() {
+                refusals.record(&target.resource, now);
+            }
+        }
         outcomes.push(outcome);
     }
 
     Ok(ExecutionReport { outcomes })
 }
 
+/// Returns the outcome and whether Docker itself refused the deletion.
 async fn process_target(
     docker: &Docker,
     config_path: &Path,
@@ -202,7 +239,7 @@ async fn process_target(
     target: &Decision,
     runtime_protection: &ProtectionState,
     observations: &ObservationState,
-) -> TargetOutcome {
+) -> (TargetOutcome, bool) {
     let revalidated = revalidate(
         config_path,
         initial_config,
@@ -212,24 +249,20 @@ async fn process_target(
         observations,
     )
     .await;
-    match revalidated {
-        Ok(current) => match delete_target(docker, &current).await {
-            Ok(DeleteEffect::Removed(detail)) => {
-                target_outcome(target, TargetStatus::Removed, detail)
-            }
-            Ok(DeleteEffect::Skipped(detail)) => {
-                target_outcome(target, TargetStatus::Skipped, detail)
-            }
-            Ok(DeleteEffect::Failed(detail)) => {
-                target_outcome(target, TargetStatus::Failed, detail)
-            }
-            Err(source) => {
-                let (status, detail) = classify_delete_error(&source);
-                target_outcome(target, status, detail)
-            }
-        },
-        Err(detail) => target_outcome(target, TargetStatus::Skipped, detail),
-    }
+    let current = match revalidated {
+        Ok(current) => current,
+        Err(detail) => return (target_outcome(target, TargetStatus::Skipped, detail), false),
+    };
+    let (status, detail) = match delete_target(docker, &current).await {
+        Ok(DeleteEffect::Removed(detail)) => (TargetStatus::Removed, detail),
+        Ok(DeleteEffect::Skipped(detail)) => (TargetStatus::Skipped, detail),
+        Ok(DeleteEffect::Failed(detail)) => (TargetStatus::Failed, detail),
+        Err(source) => classify_delete_error(&source),
+    };
+    (
+        target_outcome(target, status, detail),
+        status == TargetStatus::Skipped,
+    )
 }
 
 fn ordered_removal_targets(plan: &Plan) -> Vec<Decision> {
@@ -313,7 +346,7 @@ async fn revalidate(
         return Err("configuration changed after the plan was created".to_owned());
     }
 
-    let inventory = collect_inventory(&loaded.config)
+    let inventory = collect_inventory_for_kind(&loaded.config, target.resource.kind)
         .await
         .map_err(|error| revalidation_inventory_error(&error))?;
     let now = epoch_seconds().map_err(|error| format!("revalidation failed: {error}"))?;
