@@ -325,8 +325,9 @@ fallback. `max_bytes` selects oldest inactive records until the cache is
 within budget. Records in use or shared with an image are kept. Records
 with no usable age are not selected. Neither is the parent of any kept
 record: Docker lists such a parent as unused but will not delete it while
-its child exists. A budget held up this way stays exceeded until the
-children qualify too. Every configured cache pass emits
+its child exists. A parent becomes a candidate once all its children are
+selected, and only selected records count as savings. A budget stays
+exceeded only when no candidate is left. Every configured cache pass emits
 an authorized-unscoped warning.
 
 ### Clean
@@ -349,8 +350,8 @@ disables parent-image pruning. Image and volume deletion are not forced;
 Docker's own reference checks are the last barrier after revalidation.
 
 Build-cache deletes use Docker's prune endpoint with one exact cache ID
-per request. Graph children are processed before parents. An empty prune
-response is a skip. An unexpected cache ID returned by Docker is a
+per request. The oldest record goes first, but never before its
+children. An empty prune response is a skip. An unexpected cache ID returned by Docker is a
 failure.
 
 ### Daemon
@@ -369,7 +370,10 @@ failure.
 - Only an event's type and action are read. They do not infer ownership
   or inspect liveness. Events have no delete path.
 - A target Docker refuses to delete is kept for one hour, or until the
-  resource changes. `SIGHUP` and a restart clear that memory.
+  resource changes. That includes an explicit `403`, which is still
+  reported as a failure. `SIGHUP` and a restart clear that memory.
+- A lost Docker connection wakes one pass after the event stream is live
+  again, not one per attempt.
 
 ```sh
 docker_maid daemon
@@ -381,6 +385,14 @@ docker_maid daemon --apply --log-file ~/.local/state/docker_maid/daemon.log
 `--log-file` replaces both stdout and stderr. The file rotates to
 `<PATH>.1` at 5 MiB, so the pair stays within 10 MiB. Use it under a
 service manager: `launchd` never rotates the files it redirects to.
+
+- An existing file over 5 MiB is cut to its newest lines at startup.
+- A single record over 5 MiB is shortened. In JSON, a
+  `log_record_too_large` warning replaces it.
+- One daemon owns a log, through `<PATH>.lock`. A second one is refused.
+- Symbolic links, hard links, and anything but a regular file are refused.
+- The files are readable only by their owner, even if they already existed
+  with looser permissions.
 
 On macOS and Linux, `SIGHUP` starts an immediate pass with the latest
 configuration. `SIGTERM` and `SIGINT` wait for the current pass to
@@ -652,6 +664,7 @@ remove disposable objects; they are not a cleanup of your daemon.
 | `src/configurator.rs` | Survey, propose, write |
 | `src/inventory.rs` | Docker inventory via bollard |
 | `src/plan.rs` | Inventory → disposition → immutable plan |
+| `src/cache_budget.rs` | Which build-cache records may go, leaves first |
 | `src/executor.rs` | Revalidate, lock protection, delete |
 | `src/state.rs` | Runtime protection store |
 | `src/observation.rs` | Observed-unreferenced clocks |

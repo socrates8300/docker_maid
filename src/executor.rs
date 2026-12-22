@@ -1,13 +1,15 @@
 //! Safety-critical application of an immutable cleanup plan.
 
+use crate::cache_budget::removal_order;
 use crate::config::{load_config, Config, LoadedConfig};
 use crate::inventory::{collect_inventory_for_kind, InventoryError};
 use crate::observation::ObservationState;
 use crate::plan::{
-    build_plan_with_context, Action, Decision, Plan, PlanContext, ResourceKind, ResourceState,
+    build_plan_with_refusals, Action, Decision, InventoryItem, Plan, PlanContext, ResourceKind,
+    ResourceState,
 };
 use crate::refusal::RefusalMemory;
-use crate::state::{ProtectionState, ProtectionStore, StateError};
+use crate::state::{ProtectionStore, StateError};
 use bollard::errors::Error as BollardError;
 use bollard::models::BuildPruneResponse;
 use bollard::query_parameters::{
@@ -15,7 +17,7 @@ use bollard::query_parameters::{
     RemoveVolumeOptionsBuilder,
 };
 use bollard::Docker;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -186,7 +188,9 @@ pub async fn execute_plan(
 /// Apply a plan as [`execute_plan`] does, and record each deletion Docker
 /// refused so a long-running caller can hold it back from later passes.
 ///
-/// Targets dropped by revalidation are not refusals: Docker was never asked.
+/// Revalidation honors `refusals` too, so a record refused earlier in this pass
+/// protects its build-cache ancestors for the rest of it. Targets dropped by
+/// revalidation are not refusals: Docker was never asked.
 ///
 /// # Errors
 ///
@@ -214,15 +218,16 @@ pub async fn execute_plan_with_refusals(
             initial_config,
             initial_source,
             &target,
-            protection.state(),
-            observations,
+            &PlanContext {
+                protection: protection.state(),
+                observations,
+            },
+            refusals,
         )
         .await;
-        if refused {
-            // An unreadable clock only costs a retry on the next pass.
-            if let Ok(now) = epoch_seconds() {
-                refusals.record(&target.resource, now);
-            }
+        // An unreadable clock only costs a retry on the next pass.
+        if let (Some(resource), Ok(now)) = (refused, epoch_seconds()) {
+            refusals.record(&resource, now);
         }
         outcomes.push(outcome);
     }
@@ -230,106 +235,74 @@ pub async fn execute_plan_with_refusals(
     Ok(ExecutionReport { outcomes })
 }
 
-/// Returns the outcome and whether Docker itself refused the deletion.
+/// Returns the outcome, and the resource as Docker last listed it if Docker
+/// itself refused the deletion.
 async fn process_target(
     docker: &Docker,
     config_path: &Path,
     initial_config: &Config,
     initial_source: &str,
     target: &Decision,
-    runtime_protection: &ProtectionState,
-    observations: &ObservationState,
-) -> (TargetOutcome, bool) {
+    context: &PlanContext<'_>,
+    refusals: &RefusalMemory,
+) -> (TargetOutcome, Option<InventoryItem>) {
     let revalidated = revalidate(
         config_path,
         initial_config,
         initial_source,
         target,
-        runtime_protection,
-        observations,
+        context,
+        refusals,
     )
     .await;
     let current = match revalidated {
         Ok(current) => current,
-        Err(detail) => return (target_outcome(target, TargetStatus::Skipped, detail), false),
+        Err(detail) => return (target_outcome(target, TargetStatus::Skipped, detail), None),
     };
+    let mut forbidden = false;
     let (status, detail) = match delete_target(docker, &current).await {
         Ok(DeleteEffect::Removed(detail)) => (TargetStatus::Removed, detail),
         Ok(DeleteEffect::Skipped(detail)) => (TargetStatus::Skipped, detail),
         Ok(DeleteEffect::Failed(detail)) => (TargetStatus::Failed, detail),
-        Err(source) => classify_delete_error(&source),
+        Err(source) => {
+            forbidden = is_forbidden(&source);
+            classify_delete_error(&source)
+        }
     };
+    let refused = forbidden || status == TargetStatus::Skipped;
     (
         target_outcome(target, status, detail),
-        status == TargetStatus::Skipped,
+        refused.then_some(current.resource),
     )
 }
 
 fn ordered_removal_targets(plan: &Plan) -> Vec<Decision> {
-    let cache_parents = plan
-        .decisions
-        .iter()
-        .filter(|decision| decision.resource.kind == ResourceKind::BuildCache)
-        .map(|decision| {
-            (
-                decision.resource.id.clone(),
-                decision.resource.parent_ids.clone(),
-            )
-        })
-        .collect::<HashMap<_, _>>();
-    let mut cache_depths = HashMap::new();
-    for id in cache_parents.keys() {
-        cache_depth(id, &cache_parents, &mut cache_depths, &mut HashSet::new());
-    }
-
-    let mut targets = plan
+    let (cache, mut targets): (Vec<_>, Vec<_>) = plan
         .decisions
         .iter()
         .filter(|decision| decision.action == Action::Remove)
-        .cloned()
+        .partition(|decision| decision.resource.kind == ResourceKind::BuildCache);
+    targets.sort_by_key(|decision| {
+        (
+            decision.resource.kind,
+            &decision.resource.name,
+            &decision.resource.id,
+        )
+    });
+    let by_id = cache
+        .iter()
+        .map(|decision| (decision.resource.id.as_str(), *decision))
+        .collect::<HashMap<_, _>>();
+    let records = cache
+        .iter()
+        .map(|decision| &decision.resource)
         .collect::<Vec<_>>();
-    targets.sort_by(|left, right| {
-        left.resource
-            .kind
-            .cmp(&right.resource.kind)
-            .then_with(|| {
-                if left.resource.kind == ResourceKind::BuildCache {
-                    cache_depths
-                        .get(&right.resource.id)
-                        .unwrap_or(&0)
-                        .cmp(cache_depths.get(&left.resource.id).unwrap_or(&0))
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-            })
-            .then_with(|| left.resource.name.cmp(&right.resource.name))
-            .then_with(|| left.resource.id.cmp(&right.resource.id))
-    });
-    targets
-}
-
-fn cache_depth(
-    id: &str,
-    parents: &HashMap<String, Vec<String>>,
-    memo: &mut HashMap<String, usize>,
-    visiting: &mut HashSet<String>,
-) -> usize {
-    if let Some(depth) = memo.get(id) {
-        return *depth;
-    }
-    if !visiting.insert(id.to_owned()) {
-        return 0;
-    }
-    let depth = parents.get(id).map_or(0, |ids| {
-        ids.iter()
-            .filter(|parent| parents.contains_key(parent.as_str()))
-            .map(|parent| cache_depth(parent, parents, memo, visiting).saturating_add(1))
-            .max()
-            .unwrap_or(0)
-    });
-    visiting.remove(id);
-    memo.insert(id.to_owned(), depth);
-    depth
+    targets.extend(
+        removal_order(&records)
+            .into_iter()
+            .filter_map(|item| by_id.get(item.id.as_str()).copied()),
+    );
+    targets.into_iter().cloned().collect()
 }
 
 async fn revalidate(
@@ -337,8 +310,8 @@ async fn revalidate(
     initial_config: &Config,
     initial_source: &str,
     target: &Decision,
-    runtime_protection: &ProtectionState,
-    observations: &ObservationState,
+    context: &PlanContext<'_>,
+    refusals: &RefusalMemory,
 ) -> Result<Decision, String> {
     let loaded = load_config(Some(config_path), Path::new("."), None)
         .map_err(|error| format!("revalidation could not load configuration: {error}"))?;
@@ -350,16 +323,8 @@ async fn revalidate(
         .await
         .map_err(|error| revalidation_inventory_error(&error))?;
     let now = epoch_seconds().map_err(|error| format!("revalidation failed: {error}"))?;
-    let current_plan = build_plan_with_context(
-        &loaded.config,
-        inventory,
-        now,
-        &PlanContext {
-            protection: runtime_protection,
-            observations,
-        },
-    )
-    .map_err(|error| format!("revalidation could not rebuild the plan: {error}"))?;
+    let current_plan = build_plan_with_refusals(&loaded.config, inventory, now, context, refusals)
+        .map_err(|error| format!("revalidation could not rebuild the plan: {error}"))?;
     select_revalidated_target(target, &current_plan).cloned()
 }
 
@@ -386,6 +351,14 @@ fn select_revalidated_target<'a>(
     }
     if current.disposition != target.disposition || current.matched_rule != target.matched_rule {
         return Err("resource no longer matches the same authorized rule".to_owned());
+    }
+    if target.resource.kind == ResourceKind::BuildCache
+        && current_plan
+            .decisions
+            .iter()
+            .any(|decision| decision.resource.parent_ids.contains(&target.resource.id))
+    {
+        return Err("a child cache record still exists".to_owned());
     }
     Ok(current)
 }
@@ -488,6 +461,18 @@ fn classify_prune_response(target_id: &str, response: &BuildPruneResponse) -> De
         ));
     }
     DeleteEffect::Skipped("Docker did not delete the build-cache record".to_owned())
+}
+
+/// An explicit denial, such as from an authorization plugin. It stays a failure,
+/// but repeating the request cannot succeed until something changes.
+fn is_forbidden(source: &BollardError) -> bool {
+    matches!(
+        source,
+        BollardError::DockerResponseServerError {
+            status_code: 403,
+            ..
+        }
+    )
 }
 
 fn classify_delete_error(source: &BollardError) -> (TargetStatus, String) {

@@ -3,10 +3,11 @@
 //! Docker can decline a deletion for reasons its inventory does not expose.
 //! Retrying on every pass costs a full revalidation per target and cannot
 //! succeed until something changes, so an apply daemon holds a refused target
-//! back until the resource looks different or [`REFUSAL_RETRY`] passes. The
-//! record only ever removes targets from a plan.
+//! back until the resource looks different or [`REFUSAL_RETRY`] passes. A pass
+//! in which the target is not eligible anyway does not end the hold. The record
+//! only ever removes targets from a plan.
 
-use crate::plan::{Action, InventoryItem, Plan, ResourceKind};
+use crate::plan::{Action, Disposition, InventoryItem, Plan, ResourceKind};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -35,34 +36,55 @@ impl RefusalMemory {
         );
     }
 
+    /// Forget refusals that expired, or whose resource changed or disappeared.
+    ///
+    /// `inventory` must be complete, because an absent resource counts as gone.
+    pub fn forget_stale(&mut self, inventory: &[InventoryItem], now_epoch_seconds: i64) {
+        let mut remembered = std::mem::take(&mut self.refusals);
+        for item in inventory {
+            let key = (item.kind, item.id.clone());
+            if let Some(refusal) = remembered.remove(&key) {
+                if refusal.covers(item, now_epoch_seconds) {
+                    self.refusals.insert(key, refusal);
+                }
+            }
+        }
+    }
+
+    /// Whether Docker recently refused to delete this exact resource.
+    #[must_use]
+    pub fn holds(&self, resource: &InventoryItem, now_epoch_seconds: i64) -> bool {
+        self.refusals
+            .get(&(resource.kind, resource.id.clone()))
+            .is_some_and(|refusal| refusal.covers(resource, now_epoch_seconds))
+    }
+
     /// Keep every planned removal that Docker already refused.
     ///
-    /// Refusals that expired, or whose resource changed or disappeared, are
-    /// forgotten, so those targets stay in the plan.
-    pub fn hold_back(&mut self, plan: &mut Plan, now_epoch_seconds: i64) {
-        let mut remembered = std::mem::take(&mut self.refusals);
+    /// Build-cache selection has already kept its refused records, so those
+    /// only gain the reason.
+    pub(crate) fn hold_back(&self, plan: &mut Plan, now_epoch_seconds: i64) {
         for decision in &mut plan.decisions {
-            if decision.action != Action::Remove {
-                continue;
+            let kept_for_refusal = decision.resource.kind == ResourceKind::BuildCache
+                && decision.disposition == Disposition::AuthorizedUnscoped;
+            if (decision.action == Action::Remove || kept_for_refusal)
+                && self.holds(&decision.resource, now_epoch_seconds)
+            {
+                decision.action = Action::Keep;
+                decision.reason = format!(
+                    "Docker refused this deletion; retried after {} or when the resource changes",
+                    humantime::format_duration(REFUSAL_RETRY)
+                );
             }
-            let key = (decision.resource.kind, decision.resource.id.clone());
-            let Some(refusal) = remembered.remove(&key) else {
-                continue;
-            };
-            if refusal.resource != decision.resource || refusal.has_expired(now_epoch_seconds) {
-                continue;
-            }
-            decision.action = Action::Keep;
-            decision.reason = format!(
-                "Docker refused this deletion; retried after {} or when the resource changes",
-                humantime::format_duration(REFUSAL_RETRY)
-            );
-            self.refusals.insert(key, refusal);
         }
     }
 }
 
 impl Refusal {
+    fn covers(&self, resource: &InventoryItem, now_epoch_seconds: i64) -> bool {
+        self.resource == *resource && !self.has_expired(now_epoch_seconds)
+    }
+
     /// A clock that moved backwards counts as expired rather than holding the
     /// target for an unknown time.
     fn has_expired(&self, now_epoch_seconds: i64) -> bool {
@@ -130,6 +152,22 @@ mod tests {
             let mut plan = removal_plan(1);
             memory.hold_back(&mut plan, NOW + pass);
             assert_eq!(plan.pending_count(), 0, "pass {pass}");
+        }
+    }
+
+    #[test]
+    fn stale_refusals_are_forgotten_and_current_ones_kept() {
+        let current = removal_plan(1).decisions.remove(0).resource;
+        let changed = removal_plan(2).decisions.remove(0).resource;
+        for (inventory, held) in [
+            (vec![current.clone()], true),
+            (vec![changed], false),
+            (Vec::new(), false),
+        ] {
+            let mut memory = RefusalMemory::default();
+            memory.record(&current, NOW);
+            memory.forget_stale(&inventory, NOW + 60);
+            assert_eq!(memory.holds(&current, NOW + 60), held, "{inventory:?}");
         }
     }
 

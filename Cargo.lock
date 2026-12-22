@@ -479,6 +479,7 @@ dependencies = [
  "futures-util",
  "globset",
  "humantime",
+ "libc",
  "os_pipe",
  "ratatui",
  "regex",

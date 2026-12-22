@@ -2,6 +2,7 @@
 
 pub mod activity;
 pub mod agent_skill;
+mod cache_budget;
 pub mod config;
 pub mod configurator;
 pub mod executor;

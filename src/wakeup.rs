@@ -22,6 +22,10 @@ pub const DEFAULT_EVENT_DEBOUNCE: Duration = Duration::from_millis(500);
 /// Pause between a dropped event stream and the next connect attempt.
 pub const EVENT_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
 
+/// How long a new event stream must stay open, once Docker answers, to count as
+/// live. Docker's client reports a refused stream only through the stream.
+const EVENT_STREAM_PROOF: Duration = Duration::from_millis(250);
+
 /// Why the daemon left its wait and will run one planner pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonWake {
@@ -119,15 +123,41 @@ pub fn spawn_docker_event_listener(inbox: Arc<EventInbox>) -> tokio::task::JoinH
     ))
 }
 
+/// Resolves only once the stream is live, so a caller may treat success as a
+/// real connection.
 async fn connect_docker_event_stream(
 ) -> Result<impl futures_util::Stream<Item = Result<(), ()>> + Unpin, ()> {
     let docker = Docker::connect_with_defaults().map_err(|_| ())?;
-    Ok(docker.events(None::<EventsOptions>).filter_map(|item| {
+    let events = docker.events(None::<EventsOptions>).filter_map(|item| {
         std::future::ready(match item {
             Ok(event) => wakes_planner(&event).then_some(Ok(())),
             Err(_) => Some(Err(())),
         })
-    }))
+    });
+    let engine_answers = async move {
+        docker.ping().await.map_err(|_| ())?;
+        tokio::time::sleep(EVENT_STREAM_PROOF).await;
+        Ok(())
+    };
+    confirm_live(events, engine_answers).await
+}
+
+/// Return `stream` once it yields an event or outlasts `proof`, whichever is
+/// first. A stream that fails or ends before then was never live.
+async fn confirm_live<S>(
+    stream: S,
+    proof: impl Future<Output = Result<(), ()>>,
+) -> Result<impl futures_util::Stream<Item = Result<(), ()>> + Unpin, ()>
+where
+    S: futures_util::Stream<Item = Result<(), ()>> + Unpin,
+{
+    let mut stream = stream.peekable();
+    let first = tokio::select! {
+        biased;
+        first = std::pin::Pin::new(&mut stream).peek() => first.copied().unwrap_or(Err(())),
+        proven = proof => proven,
+    };
+    first.map(|()| stream)
 }
 
 async fn listen_event_streams<S, F, Fut>(inbox: Arc<EventInbox>, mut connect: F, backoff: Duration)
@@ -136,21 +166,19 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<S, ()>>,
 {
-    let mut ever_live = false;
+    // Any earlier attempt, failed or dropped, may have hidden changes from the
+    // passes that ran meanwhile.
+    let mut attempted = false;
     loop {
         if let Ok(mut stream) = connect().await {
-            if ever_live {
+            if attempted {
                 inbox.record_reconnect();
             }
-            while let Some(item) = stream.next().await {
-                if item.is_ok() {
-                    ever_live = true;
-                    inbox.record_event();
-                } else {
-                    break;
-                }
+            while let Some(Ok(())) = stream.next().await {
+                inbox.record_event();
             }
         }
+        attempted = true;
         tokio::time::sleep(backoff).await;
     }
 }
@@ -388,6 +416,51 @@ mod tests {
         )
         .await;
         assert_eq!(wake, DaemonWake::Terminate);
+    }
+
+    #[tokio::test]
+    async fn only_a_stream_that_outlasts_the_proof_or_yields_is_live() {
+        let proven = || std::future::ready(Ok(()));
+        let unproven = || std::future::ready(Err(()));
+        let refused = stream::iter([Err(())]).boxed();
+        let ended = stream::empty().boxed();
+        let quiet = || stream::pending().boxed();
+
+        assert!(confirm_live(refused, proven()).await.is_err());
+        assert!(confirm_live(ended, proven()).await.is_err());
+        assert!(confirm_live(quiet(), unproven()).await.is_err());
+        assert!(confirm_live(quiet(), proven()).await.is_ok());
+
+        let mut live = confirm_live(stream::iter([Ok(())]).boxed(), pending())
+            .await
+            .expect("a stream with an event is live");
+        assert_eq!(live.next().await, Some(Ok(())), "the event is not lost");
+    }
+
+    #[tokio::test]
+    async fn failed_attempts_record_nothing_until_a_stream_is_live() {
+        let inbox = EventInbox::new();
+        let connects = Arc::new(AtomicUsize::new(0));
+        let factory_connects = connects.clone();
+        let handle = tokio::spawn(listen_event_streams(
+            inbox.clone(),
+            move || {
+                let n = factory_connects.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(if n < 5 {
+                    Err(())
+                } else {
+                    Ok(stream::pending().boxed())
+                })
+            },
+            Duration::from_millis(1),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), inbox.notified())
+            .await
+            .expect("the live stream is reported");
+        assert_eq!(connects.load(Ordering::SeqCst), 6);
+        assert_eq!(inbox.take().reconnects, 1);
+        handle.abort();
     }
 
     #[tokio::test]

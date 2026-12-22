@@ -373,7 +373,7 @@ with exit `6`.
 
 ## Daemon NDJSON
 
-`daemon --format json` writes these event types to stdout, or to the `--log-file` path. That file also receives the warning and error documents that otherwise go to stderr:
+`daemon --format json` writes these event types to stdout, or to the `--log-file` path. That file also receives the warning and error documents that otherwise go to stderr. A record over 5 MiB is replaced there by a warning of kind `log_record_too_large`:
 
 | Event | Purpose |
 |---|---|

@@ -14,7 +14,9 @@ use docker_maid::inventory::{collect_inventory, collect_inventory_for_configurat
 use docker_maid::labels;
 use docker_maid::machine;
 use docker_maid::observation::{ObservationState, ObservationStore};
-use docker_maid::plan::{build_plan_with_context, Action, Disposition, Plan, PlanContext};
+use docker_maid::plan::{
+    build_plan_with_context, build_plan_with_refusals, Action, Disposition, Plan, PlanContext,
+};
 use docker_maid::refusal::RefusalMemory;
 use docker_maid::spawn::{spawn_sandbox, SpawnError, SpawnOutcome, SpawnRequest};
 use docker_maid::stamp::Stamp;
@@ -1098,9 +1100,10 @@ async fn run_cleanup(
     apply: bool,
     format: OutputFormat,
 ) -> Result<RunOutcome, RunError> {
-    let prepared = prepare_cleanup(explicit_config, format).await?;
+    let mut refusals = RefusalMemory::default();
+    let prepared = prepare_cleanup(explicit_config, format, &mut refusals).await?;
     let result = if clean_command && apply {
-        apply_cleanup(&prepared, "clean", format, &mut RefusalMemory::default()).await?
+        apply_cleanup(&prepared, "clean", format, &mut refusals).await?
     } else {
         dry_run_cleanup(&prepared)
     };
@@ -1135,6 +1138,7 @@ struct CleanupPassResult {
 async fn prepare_cleanup(
     explicit_config: Option<&Path>,
     format: OutputFormat,
+    refusals: &mut RefusalMemory,
 ) -> Result<PreparedCleanup, RunError> {
     let loaded = load_selected_config(explicit_config)?;
     if loaded.config.rules.build_cache.is_some() {
@@ -1150,7 +1154,8 @@ async fn prepare_cleanup(
     let inventory = collect_inventory(&loaded.config).await?;
     let now = epoch_seconds()?;
     let observations = ObservationStore::new(state_paths.clone()).record(&inventory, now)?;
-    let plan = build_plan_with_context(
+    refusals.forget_stale(&inventory, now);
+    let plan = build_plan_with_refusals(
         &loaded.config,
         inventory,
         now,
@@ -1158,6 +1163,7 @@ async fn prepare_cleanup(
             protection: &runtime_protection,
             observations: &observations,
         },
+        refusals,
     )
     .map_err(|error| RunError::Internal(format!("cannot build plan: {error}")))?;
 
@@ -1420,8 +1426,7 @@ async fn run_daemon_pass(
     format: OutputFormat,
     refusals: &mut RefusalMemory,
 ) -> Result<Duration, RunError> {
-    let mut prepared = prepare_cleanup(explicit_config, format).await?;
-    refusals.hold_back(&mut prepared.plan, epoch_seconds()?);
+    let prepared = prepare_cleanup(explicit_config, format, refusals).await?;
     let next_interval = daemon_interval(&prepared.loaded.config, interval_override)?;
     let result = if apply {
         apply_cleanup(&prepared, "daemon", format, refusals).await?

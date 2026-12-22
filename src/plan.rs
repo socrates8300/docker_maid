@@ -1,11 +1,13 @@
 //! Pure policy evaluation and deterministic dry-run plan rendering.
 
+use crate::cache_budget::{self, CacheSelection};
 use crate::config::{BuildCacheRule, CommonRule, Config, RuleScope, Selectors};
 use crate::observation::ObservationState;
+use crate::refusal::RefusalMemory;
 use crate::state::ProtectionState;
 use globset::{Glob, GlobMatcher};
 use regex::Regex;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
@@ -301,8 +303,33 @@ pub fn build_plan_with_context(
     now_epoch_seconds: i64,
     context: &PlanContext<'_>,
 ) -> Result<Plan, PlanError> {
+    build_plan_with_refusals(
+        config,
+        inventory,
+        now_epoch_seconds,
+        context,
+        &RefusalMemory::default(),
+    )
+}
+
+/// Evaluate a plan as [`build_plan_with_context`] does, and keep every target
+/// Docker recently refused to delete.
+///
+/// A held build-cache record also keeps its ancestors and frees nothing toward
+/// the budget, so refusals are part of selection rather than a later filter.
+///
+/// # Errors
+///
+/// Returns an error if a selector or duration cannot be compiled.
+pub fn build_plan_with_refusals(
+    config: &Config,
+    inventory: Vec<InventoryItem>,
+    now_epoch_seconds: i64,
+    context: &PlanContext<'_>,
+    refusals: &RefusalMemory,
+) -> Result<Plan, PlanError> {
     let policy = CompiledPolicy::compile(config)?;
-    let build_cache = policy.select_build_cache(&inventory, now_epoch_seconds);
+    let build_cache = policy.select_build_cache(&inventory, now_epoch_seconds, context, refusals);
     let mut decisions = inventory
         .into_iter()
         .map(|item| policy.decide(item, now_epoch_seconds, &build_cache, context))
@@ -314,7 +341,9 @@ pub fn build_plan_with_context(
             &right.resource.id,
         ))
     });
-    Ok(Plan { decisions })
+    let mut plan = Plan { decisions };
+    refusals.hold_back(&mut plan, now_epoch_seconds);
+    Ok(plan)
 }
 
 struct CompiledPolicy {
@@ -436,7 +465,7 @@ impl CompiledPolicy {
         &self,
         item: InventoryItem,
         now: i64,
-        build_cache: &BuildCacheSelection,
+        build_cache: &CacheSelection,
         context: &PlanContext<'_>,
     ) -> Decision {
         if let Some(reason) = context.protection.match_reason(&item) {
@@ -659,80 +688,33 @@ impl CompiledPolicy {
         unowned(item)
     }
 
-    fn select_build_cache(&self, inventory: &[InventoryItem], now: i64) -> BuildCacheSelection {
+    fn select_build_cache(
+        &self,
+        inventory: &[InventoryItem],
+        now: i64,
+        context: &PlanContext<'_>,
+        refusals: &RefusalMemory,
+    ) -> CacheSelection {
         let Some(rule) = &self.build_cache else {
-            return BuildCacheSelection::default();
+            return CacheSelection::default();
         };
         let cache = inventory
             .iter()
             .filter(|item| item.kind == ResourceKind::BuildCache)
             .collect::<Vec<_>>();
-        let total_bytes = cache
-            .iter()
-            .filter_map(|item| item.size)
-            .fold(0_u64, u64::saturating_add);
-        let mut removals = BTreeMap::new();
-
-        if let Some(threshold) = rule.older_than {
-            for item in &cache {
-                if item.referenced {
-                    continue;
-                }
-                let age = age_seconds(now, item.state_since.or(item.created_at));
-                if age.is_some_and(|seconds| seconds >= threshold.as_secs()) {
-                    removals.insert(
-                        item.id.clone(),
-                        format!(
-                            "authorized-unscoped build cache; last-use age {} meets {}",
-                            format_duration(age.unwrap_or_default()),
-                            format_duration(threshold.as_secs())
-                        ),
-                    );
-                }
-            }
-        }
-
-        let selected_bytes = cache
-            .iter()
-            .filter(|item| removals.contains_key(&item.id))
-            .filter_map(|item| item.size)
-            .fold(0_u64, u64::saturating_add);
-        let mut retained_bytes = total_bytes.saturating_sub(selected_bytes);
-        if let Some(max_bytes) = rule.max_bytes {
-            let mut candidates = cache
-                .iter()
-                .filter(|item| !item.referenced && !removals.contains_key(&item.id))
-                .filter(|item| item.size.is_some())
-                .filter_map(|item| {
-                    item.state_since
-                        .or(item.created_at)
-                        .map(|last_used| (*item, last_used))
-                })
-                .collect::<Vec<_>>();
-            candidates.sort_by(|(left, left_used), (right, right_used)| {
-                (left_used, &left.id).cmp(&(right_used, &right.id))
-            });
-            for (item, _) in candidates {
-                if retained_bytes <= max_bytes {
-                    break;
-                }
-                removals.insert(
-                    item.id.clone(),
-                    format!(
-                        "authorized-unscoped build cache; oldest-first removal reduces cache from {total_bytes} bytes toward {max_bytes} bytes"
-                    ),
-                );
-                retained_bytes = retained_bytes.saturating_sub(item.size.unwrap_or(0));
-            }
-        }
-        BuildCacheSelection::without_parents_of_kept_records(&cache, removals)
+        cache_budget::select(&cache, now, rule.older_than, rule.max_bytes, |item| {
+            item.referenced
+                || context.protection.match_reason(item).is_some()
+                || self.protection.match_reason(item).is_some()
+                || refusals.holds(item, now)
+        })
     }
 
     fn decide_build_cache(
         &self,
         item: InventoryItem,
         now: i64,
-        selection: &BuildCacheSelection,
+        selection: &CacheSelection,
     ) -> Decision {
         if self.build_cache.is_none() {
             return unowned(item);
@@ -768,47 +750,6 @@ impl CompiledPolicy {
             Some("build-cache".to_owned()),
             reason.to_owned(),
         )
-    }
-}
-
-/// Build-cache records one plan may remove, and the ones a child holds back.
-#[derive(Default)]
-struct BuildCacheSelection {
-    removals: BTreeMap<String, String>,
-    held_by_child: BTreeSet<String>,
-}
-
-impl BuildCacheSelection {
-    /// Drop every selected record that a kept record descends from.
-    ///
-    /// Docker reports such a parent as neither in use nor shared, but its
-    /// prune endpoint silently declines to delete it while the child exists.
-    fn without_parents_of_kept_records(
-        cache: &[&InventoryItem],
-        mut removals: BTreeMap<String, String>,
-    ) -> Self {
-        let parents = cache
-            .iter()
-            .map(|item| (item.id.as_str(), item.parent_ids.as_slice()))
-            .collect::<BTreeMap<_, _>>();
-        let mut held_by_child = BTreeSet::new();
-        let mut kept = parents
-            .keys()
-            .copied()
-            .filter(|id| !removals.contains_key(*id))
-            .collect::<Vec<_>>();
-        while let Some(child) = kept.pop() {
-            for parent in parents.get(child).copied().unwrap_or_default() {
-                if removals.remove(parent).is_some() {
-                    held_by_child.insert(parent.clone());
-                    kept.push(parent);
-                }
-            }
-        }
-        Self {
-            removals,
-            held_by_child,
-        }
     }
 }
 
@@ -977,7 +918,7 @@ fn parse_optional_duration(
         .transpose()
 }
 
-fn age_seconds(now: i64, timestamp: Option<i64>) -> Option<u64> {
+pub(crate) fn age_seconds(now: i64, timestamp: Option<i64>) -> Option<u64> {
     let timestamp = timestamp?;
     now.checked_sub(timestamp)?.try_into().ok()
 }
@@ -1051,7 +992,7 @@ fn unowned(resource: InventoryItem) -> Decision {
     )
 }
 
-fn format_duration(seconds: u64) -> String {
+pub(crate) fn format_duration(seconds: u64) -> String {
     const MINUTE: u64 = 60;
     const HOUR: u64 = 60 * MINUTE;
     const DAY: u64 = 24 * HOUR;
@@ -1289,6 +1230,30 @@ allow_unscoped = true
             .find(|decision| decision.resource.name == "live-base")
             .expect("live-base decision");
         assert!(base.reason.contains("parent of a kept"), "{}", base.reason);
+    }
+
+    #[test]
+    fn build_cache_ancestors_of_a_protected_record_are_not_removal_targets() {
+        let config = config(
+            r#"
+[protect]
+names = ["^leaf$"]
+
+[rules.build_cache]
+older_than = "12h"
+allow_unscoped = true
+"#,
+        );
+        let mut leaf = item(ResourceKind::BuildCache, "leaf");
+        leaf.parent_ids = vec!["id-base".to_owned()];
+        let plan = build_plan(
+            &config,
+            vec![item(ResourceKind::BuildCache, "base"), leaf],
+            NOW,
+        )
+        .expect("plan");
+
+        assert_eq!(plan.pending_count(), 0, "{:?}", plan.decisions);
     }
 
     #[test]

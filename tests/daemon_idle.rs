@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,13 +25,52 @@ const SETTLE: Duration = Duration::from_millis(1_500);
 
 static NEXT_ROOT_ID: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Default)]
+const STUCK_CACHE: &str = r#"{"ID":"undeletable","Type":"regular","Description":"stuck","InUse":false,"Shared":false,"Size":10,"CreatedAt":"2020-01-01T00:00:00Z","LastUsedAt":"2020-01-01T00:00:00Z","UsageCount":1}"#;
+const AGE_POLICY: &str = "[rules.build_cache]\nolder_than = '1s'\nallow_unscoped = true\n";
+
 struct EngineState {
     prunes: AtomicUsize,
+    /// Raw query of every prune request, in order.
+    prune_requests: Mutex<Vec<String>>,
+    /// Build-cache records, as Docker would list them.
+    cache: Mutex<String>,
+    /// Answer prunes with 403 instead of an empty success.
+    forbid_prunes: AtomicBool,
+    /// Drop every connection without an answer.
+    offline: AtomicBool,
     subscribers: Mutex<Vec<UnixStream>>,
 }
 
+impl Default for EngineState {
+    fn default() -> Self {
+        Self {
+            prunes: AtomicUsize::new(0),
+            prune_requests: Mutex::default(),
+            cache: Mutex::new(STUCK_CACHE.to_owned()),
+            forbid_prunes: AtomicBool::new(false),
+            offline: AtomicBool::new(false),
+            subscribers: Mutex::default(),
+        }
+    }
+}
+
 impl EngineState {
+    fn set_cache(&self, records: &str) {
+        records.clone_into(&mut self.cache.lock().expect("lock cache records"));
+    }
+
+    fn disconnect(&self) {
+        self.offline.store(true, Ordering::SeqCst);
+        for stream in self
+            .subscribers
+            .lock()
+            .expect("lock event subscribers")
+            .drain(..)
+        {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
     fn emit(&self, event: &str) {
         let chunk = format!("{:x}\r\n{event}\n\r\n", event.len() + 1);
         self.subscribers
@@ -50,6 +89,9 @@ impl EngineState {
 }
 
 fn serve_connection(mut stream: UnixStream, state: &EngineState) {
+    if state.offline.load(Ordering::SeqCst) {
+        return;
+    }
     let mut reader = BufReader::new(stream.try_clone().expect("clone engine stream"));
     let mut request = String::new();
     if reader.read_line(&mut request).unwrap_or(0) == 0 {
@@ -84,12 +126,27 @@ fn serve_connection(mut stream: UnixStream, state: &EngineState) {
         return;
     }
 
+    let cache_usage = format!(
+        r#"{{"BuildCacheUsage":{{"Items":[{}]}}}}"#,
+        state.cache.lock().expect("lock cache records")
+    );
+    let mut status = "200 OK";
     let body = if request.contains("/build/prune") {
         state.prunes.fetch_add(1, Ordering::SeqCst);
-        state.emit(EMPTY_CACHE_PRUNE);
-        r#"{"CachesDeleted":null,"SpaceReclaimed":0}"#
+        state
+            .prune_requests
+            .lock()
+            .expect("lock prune requests")
+            .push(request.clone());
+        if state.forbid_prunes.load(Ordering::SeqCst) {
+            status = "403 Forbidden";
+            r#"{"message":"denied by policy"}"#
+        } else {
+            state.emit(EMPTY_CACHE_PRUNE);
+            r#"{"CachesDeleted":null,"SpaceReclaimed":0}"#
+        }
     } else if request.contains("/system/df") {
-        r#"{"BuildCacheUsage":{"Items":[{"ID":"undeletable","Type":"regular","Description":"stuck","InUse":false,"Shared":false,"Size":10,"CreatedAt":"2020-01-01T00:00:00Z","LastUsedAt":"2020-01-01T00:00:00Z","UsageCount":1}]}}"#
+        cache_usage.as_str()
     } else if request.contains("/volumes") {
         r#"{"Volumes":[],"Warnings":[]}"#
     } else {
@@ -97,7 +154,7 @@ fn serve_connection(mut stream: UnixStream, state: &EngineState) {
     };
     let _ = write!(
         stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
 }
@@ -114,6 +171,10 @@ impl Fixture {
     }
 
     fn start_with(extra: &[&str]) -> Self {
+        Self::start_on(EngineState::default(), AGE_POLICY, extra)
+    }
+
+    fn start_on(engine: EngineState, policy: &str, extra: &[&str]) -> Self {
         // Unix socket paths have a short limit, so the directory name is terse.
         let root = std::env::temp_dir().join(format!(
             "dm-idle-{}-{}",
@@ -122,15 +183,11 @@ impl Fixture {
         ));
         fs::create_dir_all(&root).expect("create idle test directory");
         let config = root.join("c.toml");
-        fs::write(
-            &config,
-            "[rules.build_cache]\nolder_than = '1s'\nallow_unscoped = true\n",
-        )
-        .expect("write idle test config");
+        fs::write(&config, policy).expect("write idle test config");
 
         let socket = root.join("d.sock");
         let listener = UnixListener::bind(&socket).expect("bind scripted engine");
-        let state = Arc::new(EngineState::default());
+        let state = Arc::new(engine);
         let engine = state.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -175,6 +232,13 @@ impl Fixture {
             .iter()
             .map(|event| event["trigger"].as_str().unwrap_or_default().to_owned())
             .collect()
+    }
+
+    /// Report a container change and wait for the pass it wakes.
+    fn wake_pass(&self) {
+        let passes = self.summaries().len();
+        self.state.emit(CONTAINER_DIE);
+        self.wait_for("the event-woken pass", || self.summaries().len() > passes);
     }
 
     fn prunes(&self) -> usize {
@@ -276,4 +340,134 @@ fn a_log_file_is_refused_outside_the_daemon() {
 
     assert_eq!(output.status.code(), Some(64));
     assert!(String::from_utf8_lossy(&output.stderr).contains("--log-file"));
+}
+
+fn cache_record(id: &str, parents: &[&str], size: u64) -> String {
+    serde_json::json!({
+        "ID": id, "Parents": parents, "Type": "regular", "Description": id,
+        "InUse": false, "Shared": false, "Size": size, "UsageCount": 1,
+        "CreatedAt": "2020-01-01T00:00:00Z", "LastUsedAt": "2020-01-01T00:00:00Z",
+    })
+    .to_string()
+}
+
+#[test]
+fn a_refusal_outlasts_a_pass_in_which_the_target_was_not_eligible() {
+    let stuck = cache_record("stuck", &[], 10);
+    let mut newer: Value = serde_json::from_str(&cache_record("newer", &[], 10)).expect("record");
+    newer["LastUsedAt"] = "2021-01-01T00:00:00Z".into();
+    let over_budget = format!("{stuck},{newer}");
+    let engine = EngineState::default();
+    engine.set_cache(&over_budget);
+    let daemon = Fixture::start_on(
+        engine,
+        "[rules.build_cache]\nmax_bytes = 10\nallow_unscoped = true\n",
+        &[],
+    );
+    let asked_for_stuck = || {
+        daemon
+            .state
+            .prune_requests
+            .lock()
+            .expect("lock prune requests")
+            .iter()
+            .filter(|request| request.contains("stuck"))
+            .count()
+    };
+    assert_eq!(asked_for_stuck(), 1);
+
+    daemon.state.set_cache(&stuck);
+    daemon.wake_pass();
+    daemon.state.set_cache(&over_budget);
+    daemon.wake_pass();
+
+    assert_eq!(asked_for_stuck(), 1, "Docker already refused this record");
+}
+
+#[test]
+fn a_forbidden_deletion_is_reported_as_failed_once_and_then_held_back() {
+    let engine = EngineState::default();
+    engine.forbid_prunes.store(true, Ordering::SeqCst);
+    let daemon = Fixture::start_on(engine, AGE_POLICY, &[]);
+    assert_eq!(daemon.prunes(), 1);
+
+    daemon.wake_pass();
+
+    assert_eq!(daemon.prunes(), 1, "Docker already forbade this deletion");
+    let statuses = daemon
+        .events("action")
+        .iter()
+        .map(|event| event["result"].as_str().unwrap_or_default().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(statuses, ["failed"]);
+}
+
+#[test]
+fn the_parent_of_a_refused_record_is_never_requested() {
+    let engine = EngineState::default();
+    engine.set_cache(&format!(
+        "{},{}",
+        cache_record("base", &[], 10),
+        cache_record("leaf", &["base"], 10)
+    ));
+    let daemon = Fixture::start_on(engine, AGE_POLICY, &[]);
+    daemon.wake_pass();
+
+    let requests = daemon
+        .state
+        .prune_requests
+        .lock()
+        .expect("lock prune requests");
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].contains("leaf"), "{requests:?}");
+}
+
+#[test]
+fn an_unreachable_engine_does_not_wake_passes_until_it_returns() {
+    let daemon = Fixture::start();
+
+    daemon.state.disconnect();
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(daemon.triggers(), ["startup"]);
+
+    daemon.state.offline.store(false, Ordering::SeqCst);
+    daemon.wait_for("the reconnect pass", || daemon.summaries().len() == 2);
+    std::thread::sleep(SETTLE);
+    assert_eq!(daemon.triggers(), ["startup", "event"]);
+    assert_eq!(daemon.events("pass_started")[1]["reconnects"], 1);
+}
+
+#[test]
+fn an_engine_lost_after_real_events_does_not_wake_repeated_passes() {
+    let daemon = Fixture::start();
+    daemon.wake_pass();
+
+    daemon.state.disconnect();
+    std::thread::sleep(Duration::from_secs(4));
+
+    assert_eq!(daemon.triggers(), ["startup", "event"]);
+}
+
+#[test]
+fn a_symbolic_link_is_refused_as_a_log_file() {
+    let root = std::env::temp_dir().join(format!("dm-link-{}", std::process::id()));
+    fs::create_dir_all(&root).expect("create link test directory");
+    let target = root.join("target");
+    fs::write(&target, "untouched").expect("write link target");
+    let link = root.join("log");
+    std::os::unix::fs::symlink(&target, &link).expect("create symbolic link");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_docker_maid"))
+        .args(["--config", "/definitely/missing.toml", "--log-file"])
+        .arg(&link)
+        .arg("daemon")
+        .output()
+        .expect("run daemon with a linked log");
+
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let contents = fs::read_to_string(&target).expect("read link target");
+    fs::remove_dir_all(&root).expect("remove link test directory");
+    assert!(!output.status.success());
+    assert!(stderr.contains("symbolic link"), "{stderr}");
+    assert_eq!(contents, "untouched");
 }
